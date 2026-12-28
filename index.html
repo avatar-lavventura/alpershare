@@ -24,9 +24,16 @@ select { background: #44475a; color: #f8f8f2; border: 1px solid #6272a4; padding
     .thumb { position: relative; flex-shrink: 0; }
     .thumb img { height: 64px; display: block; cursor: pointer; }
     .thumb button { position: absolute; top: 0; right: 0; padding: 0 4px; }
+    .file { display: flex; align-items: center; height: 64px; max-width: 180px; padding: 0 20px 0 10px; background: #44475a; color: #f8f8f2; font-size: 12px; text-decoration: none; overflow-wrap: anywhere; overflow: hidden; }
     #view { position: fixed; inset: 0; background: #000c; display: flex; align-items: center; justify-content: center; z-index: 100; }
     #view[hidden] { display: none; }
     #view img { max-width: 95%; max-height: 95%; }
+    #sheet { display: flex; flex-direction: column; max-width: 95%; max-height: 95%; background: #282a36; border: 1px solid #6272a4; font-size: 12px; }
+    #sheet > div { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 6px 12px; background: #21222c; }
+    #sheet a { color: #8be9fd; }
+    #sheet section { overflow: auto; }
+    #sheet table { border-collapse: collapse; }
+    #sheet td { border: 1px solid #44475a; padding: 2px 8px; white-space: pre; }
   </style>
 </head>
 <body>
@@ -44,7 +51,7 @@ select { background: #44475a; color: #f8f8f2; border: 1px solid #6272a4; padding
   </div>
   <div id="imgs"></div>
   <div id="editor"></div>
-  <div id="view" hidden onclick="this.hidden = true"><img></div>
+  <div id="view" hidden onclick="this.hidden = true"></div>
 
   <script src="https://cdn.jsdelivr.net/npm/monaco-editor@0.52.0/min/vs/loader.js"></script>
   <script>
@@ -61,23 +68,73 @@ let editor, model, ws, retry = 0, typedAt = 0, lastRecv = 0, pingAt = 0, sendTim
     const viewEl = document.getElementById('view');
 
     const imgUrl = id => `/img/${encodeURIComponent(id)}?room=${encodeURIComponent(room)}`;
-    // one thumbnail per image; add and delete touch only that one, so the others are not decoded again
-    function thumb(id, src) {
+    function show(el) { viewEl.replaceChildren(el); viewEl.hidden = false; }
+
+    // read-only table of a spreadsheet's values; the parser is fetched on first use
+    async function showSheet(src, name) {
+      const panel = document.createElement('div');
+      panel.id = 'sheet';
+      panel.onclick = e => e.stopPropagation();
+      panel.innerHTML = '<div><b></b><select hidden></select><a>Download</a><span>loading...</span><button>Close</button></div><section></section>';
+      const [title, pick, link, note, close] = panel.firstChild.children;
+      title.textContent = name;
+      link.href = src;
+      link.download = name;
+      close.onclick = () => { viewEl.hidden = true; };
+      show(panel);
+      try {
+        const XLSX = await import('https://cdn.sheetjs.com/xlsx-0.20.3/package/xlsx.mjs');
+        const res = await fetch(src);
+        if (!res.ok) throw new Error('file is gone');
+        // ponytail: first 1000 rows only, a virtual scroller if people need more in the page
+        const opts = { sheetRows: 1000 };
+        const book = /\.csv$/i.test(name)
+          ? XLSX.read(await res.text(), { ...opts, type: 'string' })
+          : XLSX.read(await res.arrayBuffer(), opts);
+        pick.append(...book.SheetNames.map(n => new Option(n)));
+        pick.hidden = book.SheetNames.length < 2;
+        pick.onchange = () => {
+          const sheet = book.Sheets[pick.value];
+          const table = document.createElement('table');
+          for (const row of XLSX.utils.sheet_to_json(sheet, { header: 1, raw: false, defval: '' })) {
+            const tr = table.insertRow();
+            for (const cell of row) tr.insertCell().textContent = cell;
+          }
+          panel.lastChild.replaceChildren(table);
+          note.textContent = sheet['!fullref'] && sheet['!fullref'] !== sheet['!ref'] ? 'first 1000 rows, download for all' : '';
+        };
+        pick.onchange();
+      } catch (e) {
+        note.textContent = `No preview (${e.message})`;
+      }
+    }
+
+    // one thumbnail per image, a named tile for any other file; add and delete touch only that one, so the others are not decoded again
+    function thumb(id, src, name) {
       const t = document.createElement('span');
       t.className = 'thumb';
       t.dataset.id = id;
-      const img = new Image();
-      img.src = src;
-      img.onclick = () => { viewEl.firstChild.src = src; viewEl.hidden = false; };
+      let el;
+      if (name) {
+        el = document.createElement('a');
+        el.className = 'file';
+        el.textContent = el.title = el.download = name;
+        el.href = src;
+        if (/\.(xlsx|xlsm|xlsb|xls|ods|csv)$/i.test(name)) el.onclick = e => { e.preventDefault(); showSheet(src, name); };
+      } else {
+        el = new Image();
+        el.src = src;
+        el.onclick = () => { const big = new Image(); big.src = src; show(big); };
+      }
       const x = document.createElement('button');
       x.textContent = '\u00d7';
       x.onclick = () => { delImg(id); if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'imgdel', id })); };
-      t.append(img, x);
+      t.append(el, x);
       return t;
     }
-    function setImgs(ids) { imgsEl.replaceChildren(...ids.slice(-20).map(id => thumb(id, imgUrl(id)))); }
-    function addImg(id, src) {
-      imgsEl.append(thumb(id, src));
+    function setImgs(items) { imgsEl.replaceChildren(...items.slice(-20).map(m => thumb(m.id, imgUrl(m.id), m.name))); }
+    function addImg(id, src, name) {
+      imgsEl.append(thumb(id, src, name));
       while (imgsEl.children.length > 20) imgsEl.firstChild.remove();
     }
     function delImg(id) { [...imgsEl.children].find(t => t.dataset.id === id)?.remove(); }
@@ -90,18 +147,19 @@ let editor, model, ws, retry = 0, typedAt = 0, lastRecv = 0, pingAt = 0, sendTim
 
     // 5 MB file is ~7 MB as base64, under the servers' 8 MB message limit
     function shareFile(f) {
-      if (!f.type.startsWith('image/')) return;
-      if (f.size > 5 * 1024 * 1024) return alert('Image too big (max 5 MB)');
+      if (f.size > 5 * 1024 * 1024) return alert(`${f.name} is too big (max 5 MB)`);
+      const name = f.type.startsWith('image/') ? '' : f.name;
       const r = new FileReader();
       r.onload = () => {
-        if (!ws || ws.readyState !== WebSocket.OPEN) return alert('Offline, image not shared');
+        if (!ws || ws.readyState !== WebSocket.OPEN) return alert('Offline, file not shared');
         const id = Date.now().toString(36) + Math.random().toString(36).slice(2);
-        addImg(id, r.result);
-        ws.send(JSON.stringify({ type: 'img', id, data: r.result }));
+        addImg(id, r.result, name);
+        ws.send(JSON.stringify({ type: 'img', id, name, data: r.result }));
       };
+      r.onerror = () => alert(`Could not read ${f.name} (folders must be zipped first)`);
       r.readAsDataURL(f);
     }
-    // capture phase so Monaco never sees image drops/pastes; text pastes and drags pass through
+    // capture phase so Monaco never sees file drops or image pastes; text pastes and drags pass through
     addEventListener('dragover', e => e.preventDefault(), true);
     addEventListener('drop', e => {
       if (!e.dataTransfer.files.length) return;
@@ -307,8 +365,8 @@ let editor, model, ws, retry = 0, typedAt = 0, lastRecv = 0, pingAt = 0, sendTim
       } else if (msg.type === 'init' || msg.type === 'update') {
         applyRemoteContent(msg.content);
       }
-      if (msg.type === 'init') setImgs((msg.images || []).map(m => m.id));
-      if (msg.type === 'img') addImg(msg.id, imgUrl(msg.id));
+      if (msg.type === 'init') setImgs(msg.images || []);
+      if (msg.type === 'img') addImg(msg.id, imgUrl(msg.id), msg.name);
       if (msg.type === 'imgdel') delImg(msg.id);
       if (msg.type === 'update') {
         typingEl.textContent = 'typing...';

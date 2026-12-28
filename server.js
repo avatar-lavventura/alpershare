@@ -21,10 +21,12 @@ function getRoom(roomId) {
   return r;
 }
 
-// data:image/png;base64,... -> { mime, body }, or null if malformed
+// data:image/png;base64,... -> { mime, body }, or null if malformed; anything but an image becomes octet-stream
 function decodeImg(data) {
-  const m = typeof data === 'string' && /^data:(image\/[\w.+-]+);base64,/.exec(data);
-  return m ? { mime: m[1], body: Buffer.from(data.slice(m[0].length), 'base64') } : null;
+  const m = typeof data === 'string' && /^data:[^,]*;base64,/.exec(data);
+  if (!m) return null;
+  const mime = /^data:(image\/[\w.+-]+);/.exec(m[0])?.[1] || 'application/octet-stream';
+  return { mime, body: Buffer.from(data.slice(m[0].length), 'base64') };
 }
 
 function broadcast(room, sender, msg) {
@@ -55,6 +57,7 @@ const server = http.createServer((req, res) => {
     // ids are never reused, so the browser may cache forever; CSP sandbox stops an uploaded SVG running script
     res.writeHead(200, {
       'Content-Type': img.mime,
+      'Content-Disposition': img.mime.startsWith('image/') ? 'inline' : 'attachment',
       'Cache-Control': 'private, max-age=31536000, immutable',
       'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; sandbox",
       'X-Content-Type-Options': 'nosniff',
@@ -77,7 +80,7 @@ const server = http.createServer((req, res) => {
   res.end(HTML);
 });
 
-const wss = new WebSocketServer({ server, maxPayload: 8 * 1024 * 1024 }); // fits a 5 MB image as base64, same as server.py
+const wss = new WebSocketServer({ server, maxPayload: 8 * 1024 * 1024 }); // fits a 5 MB file as base64, same as server.py
 
 wss.on('connection', (ws, req) => {
   const roomId = new URL(req.url, `http://${req.headers.host}`).searchParams.get('room') || 'default';
@@ -87,8 +90,8 @@ wss.on('connection', (ws, req) => {
   }
   const room = getRoom(roomId);
   room.clients.add(ws);
-  // images go by id only; the browser fetches each from /img/<id> and can cache it
-  ws.send(JSON.stringify({ type: 'init', content: room.content, lang: room.lang, images: room.images.map(m => ({ id: m.id })) }));
+  // files go by id and name only; the browser fetches each from /img/<id> and can cache it
+  ws.send(JSON.stringify({ type: 'init', content: room.content, lang: room.lang, images: room.images.map(({ id, name }) => ({ id, name })) }));
 
   ws.on('message', (data) => {
     let msg, img;
@@ -102,8 +105,9 @@ wss.on('connection', (ws, req) => {
       room.lang = msg.lang;
       broadcast(room, ws, { type: 'lang', lang: msg.lang });
     } else if (msg.type === 'img' && (img = decodeImg(msg.data))) {
-      room.images = [...room.images, { id: msg.id, ...img }].slice(-20);
-      broadcast(room, ws, { type: 'img', id: msg.id });
+      const name = String(msg.name || ''); // empty for images
+      room.images = [...room.images, { id: msg.id, name, ...img }].slice(-20);
+      broadcast(room, ws, { type: 'img', id: msg.id, name });
     } else if (msg.type === 'imgdel') {
       room.images = room.images.filter(m => m.id !== msg.id);
       broadcast(room, ws, { type: 'imgdel', id: msg.id });
